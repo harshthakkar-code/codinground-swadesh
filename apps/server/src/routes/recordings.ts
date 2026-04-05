@@ -12,11 +12,15 @@ function getDb(c: { get: (key: string) => unknown }): AppDb {
 }
 
 function runBackground(c: { executionCtx?: { waitUntil(p: Promise<unknown>): void } }, p: Promise<unknown>): void {
-  if (c.executionCtx?.waitUntil) {
-    c.executionCtx.waitUntil(p);
-  } else {
-    p.catch(() => {});
+  try {
+    if (c.executionCtx?.waitUntil) {
+      c.executionCtx.waitUntil(p);
+      return;
+    }
+  } catch {
+    // executionCtx getter throws in non-Workers environments (e.g. Bun local dev)
   }
+  p.catch(() => {});
 }
 
 const app = new Hono<AppEnv>();

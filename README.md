@@ -14,84 +14,91 @@ A full-stack application for recording or uploading audio and producing speaker-
 ## Architecture
 
 ```
-Browser (Next.js)                    Server (Hono/Bun)                Python Sidecar (FastAPI)
+Browser (Next.js)                    Server (Hono)                    Python Service (FastAPI)
 ┌──────────────────┐                ┌──────────────────┐             ┌──────────────────┐
-│  Record audio    │  chunks/upload │  Save to disk    │  /transcribe│  Faster-Whisper  │
-│  Store in OPFS   │───────────────>│  Ack in Postgres │────────────>│  (real-time)     │
-│  Upload chunks   │                │                  │             │                  │
-│  Show live text  │<── SSE ────────│  Notify clients  │  /diarize   │  diarize lib     │
+│  Record audio    │  chunks/upload │  Store audio     │  /transcribe│  Faster-Whisper  │
+│  Store in OPFS   │───────────────>│  (local fs / R2) │────────────>│  (real-time)     │
+│  Upload chunks   │                │  Ack in Postgres │             │                  │
+│  Poll for text   │<── polling ────│                  │  /diarize   │  diarize lib     │
 │  Upload files    │                │  Concatenate WAV │────────────>│  (speaker ID)    │
 └──────────────────┘                └──────────────────┘             └──────────────────┘
                                            │
                                     ┌──────┴──────┐
                                     │  PostgreSQL  │
-                                    │  (Drizzle)   │
+                                    │  (Neon)      │
                                     └─────────────┘
 ```
 
-### Recording Flow
-
-1. Browser records audio and splits it into 5-second WAV chunks
-2. Each chunk is persisted in OPFS (survives tab crashes / network drops)
-3. Chunks upload to the server with retry + exponential backoff
-4. Server saves chunk to disk, acks in the database, and sends it to the Python sidecar for real-time transcription
-5. Live transcription text streams back via SSE
-6. On stop: server concatenates all chunks, runs full diarization, and stores speaker-labeled segments
-
-### Upload Flow
-
-1. User picks an audio file from disk
-2. File uploads to `POST /api/recordings/upload`
-3. Server saves the file, creates a DB entry, and responds immediately with the recording ID
-4. In the background: the file is sent to the Python sidecar for diarization + transcription
-5. User is redirected to the detail page which auto-polls until results are ready
+**Local dev** uses Bun + local filesystem for fast iteration.
+**Production** deploys to Cloudflare Workers + R2 + Cloudflare Pages.
 
 ## Tech Stack
 
 | Layer | Technology |
 |-------|-----------|
-| Frontend | Next.js (App Router), React, TailwindCSS, shadcn/ui |
-| Backend API | Hono on Bun |
-| Database | PostgreSQL with Drizzle ORM |
+| Frontend | Next.js 16 (App Router), React 19, Tailwind CSS 4, shadcn/ui |
+| Backend API | Hono (Bun locally, Cloudflare Workers in production) |
+| Database | PostgreSQL (Neon serverless) with Drizzle ORM |
+| Audio Storage | Local filesystem (dev) / Cloudflare R2 (production) |
 | Transcription | Faster-Whisper (local, free) |
 | Speaker Diarization | `diarize` library (local, no API keys) |
-| Python Sidecar | FastAPI + Uvicorn |
+| Python Service | FastAPI + Uvicorn |
 | Monorepo | Turborepo, npm workspaces |
 
 ## Prerequisites
 
 - **Node.js** >= 18 and **npm** >= 10
-- **Bun** runtime (for the server)
-- **Python** >= 3.10 (for the transcription sidecar)
-- **PostgreSQL** database
+- **Bun** runtime (for local backend dev)
+- **Python** >= 3.9 (for the transcription service)
 - **ffmpeg** (required by Faster-Whisper)
+- A **PostgreSQL** database (we use [Neon](https://neon.tech) free tier)
 
-## Getting Started
+## Getting Started (Local Development)
 
-### 1. Install Node dependencies
+### 1. Clone and install
 
 ```bash
+git clone <repo-url>
+cd Swades-AI-Hackathon
 npm install
 ```
 
-### 2. Set up PostgreSQL
+### 2. Set up environment variables
 
-Make sure you have a PostgreSQL instance running. Update the connection string in `apps/server/.env`:
+Copy the example files and fill in your values:
+
+```bash
+cp apps/server/.env.example apps/server/.env
+cp apps/web/.env.example apps/web/.env
+cp services/transcription/.env.example services/transcription/.env
+```
+
+**`apps/server/.env`** — required values:
 
 ```env
-DATABASE_URL=postgresql://postgres:password@localhost:5432/my-better-t-app
+DATABASE_URL=postgresql://user:password@host:5432/dbname?sslmode=require
 CORS_ORIGIN=http://localhost:3001
 NODE_ENV=development
 TRANSCRIPTION_SERVICE_URL=http://localhost:8000
 ```
 
-Push the schema to the database:
+**`apps/web/.env`** — required values:
+
+```env
+NEXT_PUBLIC_SERVER_URL=http://localhost:8787
+```
+
+### 3. Set up the database
+
+Create a free PostgreSQL database at [neon.tech](https://neon.tech) and paste the connection string into `apps/server/.env` as `DATABASE_URL`.
+
+Push the schema:
 
 ```bash
 npm run db:push
 ```
 
-### 3. Set up the Python transcription sidecar
+### 4. Set up the Python transcription service
 
 ```bash
 cd services/transcription
@@ -100,48 +107,103 @@ source venv/bin/activate    # On Windows: venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-Start the sidecar:
+### 5. Start all services
+
+You need three terminals:
+
+**Terminal 1 — Transcription service** (port 8000):
 
 ```bash
+cd services/transcription
+source venv/bin/activate
 python3 main.py
 ```
 
-This starts the FastAPI service on `http://localhost:8000`. On first run it downloads the Whisper model (~150 MB for the `base` model).
+On first run it downloads the Whisper model (~150 MB for `base`).
 
-You can configure the model via environment variables:
-
-```bash
-WHISPER_MODEL_SIZE=base      # tiny, base, small, medium, large-v3
-WHISPER_DEVICE=cpu           # cpu or cuda
-WHISPER_COMPUTE_TYPE=int8    # int8, float16, float32
-```
-
-### 4. Start the development servers
-
-In a separate terminal (from the project root):
+**Terminal 2 — Backend API** (port 8787):
 
 ```bash
-npm run dev
+cd apps/server
+bun run --hot src/index.local.ts
 ```
 
-This starts both apps via Turborepo:
+This runs the Hono server on Bun with local filesystem storage (audio chunks are saved to `apps/server/uploads/`). Much faster than `wrangler dev`.
 
-- **Web app:** [http://localhost:3001](http://localhost:3001)
-- **API server:** [http://localhost:3000](http://localhost:3000)
+**Terminal 3 — Frontend** (port 3001):
+
+```bash
+cd apps/web
+NEXT_PUBLIC_SERVER_URL=http://localhost:8787 npm run dev
+```
+
+### 6. Open the app
+
+Visit [http://localhost:3001](http://localhost:3001).
 
 ### Quick start summary
 
 ```bash
-# Terminal 1 — Python sidecar
-cd services/transcription
-source venv/bin/activate
-python3 main.py
+# Terminal 1 — Python transcription
+cd services/transcription && source venv/bin/activate && python3 main.py
 
-# Terminal 2 — Node apps
-npm run dev
+# Terminal 2 — Backend API (Bun + local filesystem)
+cd apps/server && bun run --hot src/index.local.ts
+
+# Terminal 3 — Frontend
+cd apps/web && NEXT_PUBLIC_SERVER_URL=http://localhost:8787 npm run dev
 ```
 
-Then open [http://localhost:3001](http://localhost:3001).
+### Alternative: Wrangler dev (closer to production)
+
+If you want to test with the Workers runtime and local R2 simulation:
+
+```bash
+# Copy server env to .dev.vars (wrangler reads this file)
+cp apps/server/.env apps/server/.dev.vars
+
+# Start wrangler dev instead of bun
+cd apps/server && npm run dev
+```
+
+## Production Deployment (Cloudflare)
+
+The app deploys to Cloudflare's free tier:
+
+| Service | Platform |
+|---------|----------|
+| Frontend | Cloudflare Pages (via `@opennextjs/cloudflare`) |
+| Backend API | Cloudflare Workers |
+| Audio Storage | Cloudflare R2 |
+| Database | Neon (free tier PostgreSQL) |
+| Transcription | HuggingFace Spaces (Docker) or self-hosted |
+
+### Deploy the backend
+
+```bash
+cd apps/server
+
+# Set secrets
+npx wrangler secret put DATABASE_URL
+npx wrangler secret put CORS_ORIGIN
+npx wrangler secret put TRANSCRIPTION_SERVICE_URL
+
+# Deploy
+npx wrangler deploy
+```
+
+### Deploy the frontend
+
+```bash
+cd apps/web
+npm run deploy
+```
+
+### Create the R2 bucket
+
+```bash
+npx wrangler r2 bucket create recording-chunks
+```
 
 ## Pages
 
@@ -163,7 +225,6 @@ Then open [http://localhost:3001](http://localhost:3001).
 | `GET` | `/api/recordings/:id/status` | Get recording status and acked chunk indices |
 | `POST` | `/api/recordings/:id/reconcile` | Re-upload a missing chunk |
 | `GET` | `/api/recordings/:id/transcript` | Get full transcript (preview or final) |
-| `GET` | `/api/recordings/:id/transcript/stream` | SSE stream for real-time transcription updates |
 
 ## Database Schema
 
@@ -178,40 +239,82 @@ Three tables managed by Drizzle ORM:
 ```
 Swades-AI-Hackathon/
 ├── apps/
-│   ├── web/                    # Next.js frontend
-│   │   └── src/
-│   │       ├── app/            # Pages (home, recorder, recording detail)
-│   │       ├── hooks/          # useRecorder, useRecordingPipeline
-│   │       ├── lib/            # OPFS storage, upload queue
-│   │       └── components/     # UI components (header, waveform)
-│   └── server/                 # Hono API server
-│       └── src/
-│           ├── index.ts        # Server entry point
-│           └── routes/         # API route handlers
+│   ├── web/                        # Next.js frontend
+│   │   ├── src/
+│   │   │   ├── app/                # Pages (home, recorder, recording detail)
+│   │   │   ├── hooks/              # useRecorder, useRecordingPipeline
+│   │   │   ├── lib/                # OPFS storage, upload queue
+│   │   │   └── components/         # UI components (header, waveform)
+│   │   ├── wrangler.jsonc          # Cloudflare Pages config
+│   │   └── .env.example
+│   └── server/                     # Hono API server
+│       ├── src/
+│       │   ├── index.ts            # Workers entry point (production)
+│       │   ├── index.local.ts      # Bun entry point (local dev, filesystem storage)
+│       │   ├── local-bucket.ts     # Filesystem adapter matching R2 API
+│       │   ├── types.ts            # Cloudflare Worker bindings
+│       │   └── routes/             # API route handlers
+│       ├── wrangler.toml           # Cloudflare Workers config
+│       └── .env.example
 ├── packages/
-│   ├── ui/                     # Shared shadcn/ui components
-│   ├── db/                     # Drizzle ORM schema & config
-│   ├── env/                    # Type-safe env validation (Zod)
-│   └── config/                 # Shared TypeScript config
+│   ├── ui/                         # Shared shadcn/ui components
+│   ├── db/                         # Drizzle ORM schema & config (Neon driver)
+│   ├── env/                        # Type-safe env validation (Zod + t3-env)
+│   └── config/                     # Shared TypeScript config
 └── services/
-    └── transcription/          # Python FastAPI sidecar
-        ├── main.py             # Transcription + diarization endpoints
-        ├── requirements.txt    # Python dependencies
-        └── Dockerfile          # Container build
+    └── transcription/              # Python FastAPI service
+        ├── main.py                 # Transcription + diarization endpoints
+        ├── requirements.txt        # Python dependencies
+        ├── Dockerfile              # Container build (for HuggingFace Spaces)
+        └── .env.example
 ```
 
 ## Available Scripts
 
 | Command | Description |
 |---------|-------------|
-| `npm run dev` | Start all apps in development mode |
+| `npm run dev` | Start web + server via Turborepo (uses wrangler for server) |
 | `npm run build` | Build all apps |
 | `npm run dev:web` | Start only the web app |
-| `npm run dev:server` | Start only the server |
+| `npm run dev:server` | Start only the server (wrangler dev) |
 | `npm run check-types` | TypeScript type checking |
 | `npm run db:push` | Push schema changes to database |
-| `npm run db:generate` | Generate database client/types |
+| `npm run db:generate` | Generate Drizzle migrations |
 | `npm run db:migrate` | Run database migrations |
 | `npm run db:studio` | Open Drizzle Studio (database UI) |
-| `npm run check` | Run linter checks (Ultracite) |
+| `npm run check` | Run linter checks (Ultracite / Oxlint) |
 | `npm run fix` | Auto-fix lint + formatting issues |
+
+### Server-specific scripts
+
+| Command | Description |
+|---------|-------------|
+| `bun run --hot src/index.local.ts` | Local dev with Bun + filesystem (fast) |
+| `npm run dev` (in `apps/server`) | Local dev with wrangler + local R2 simulation |
+| `npm run deploy` (in `apps/server`) | Deploy to Cloudflare Workers |
+
+## Environment Variables Reference
+
+### `apps/server/.env`
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `DATABASE_URL` | Yes | PostgreSQL connection string (Neon recommended) |
+| `CORS_ORIGIN` | Yes | Allowed frontend origin (e.g. `http://localhost:3001`) |
+| `NODE_ENV` | No | `development` / `production` / `test` (default: `development`) |
+| `TRANSCRIPTION_SERVICE_URL` | No | Python service URL (default: `http://localhost:8000`) |
+
+### `apps/web/.env`
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `NEXT_PUBLIC_SERVER_URL` | Yes | Backend API URL (e.g. `http://localhost:8787`) |
+
+### `services/transcription/.env`
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `WHISPER_MODEL_SIZE` | No | Model size: `tiny`, `base`, `small`, `medium`, `large-v3` (default: `base`) |
+| `WHISPER_DEVICE` | No | `cpu` or `cuda` (default: `cpu`) |
+| `WHISPER_COMPUTE_TYPE` | No | `int8`, `float16`, `float32` (default: `int8`) |
+| `PORT` | No | Server port (default: `8000`) |
