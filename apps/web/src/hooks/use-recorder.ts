@@ -9,6 +9,7 @@ export interface WavChunk {
   url: string
   duration: number
   timestamp: number
+  chunkIndex: number
 }
 
 export type RecorderStatus = "idle" | "requesting" | "recording" | "paused"
@@ -16,6 +17,7 @@ export type RecorderStatus = "idle" | "requesting" | "recording" | "paused"
 interface UseRecorderOptions {
   chunkDuration?: number
   deviceId?: string
+  onChunk?: (chunk: WavChunk) => void
 }
 
 function encodeWav(samples: Float32Array, sampleRate: number): Blob {
@@ -66,7 +68,7 @@ function resample(input: Float32Array, fromRate: number, toRate: number): Float3
 }
 
 export function useRecorder(options: UseRecorderOptions = {}) {
-  const { chunkDuration = 5, deviceId } = options
+  const { chunkDuration = 5, deviceId, onChunk } = options
 
   const [status, setStatus] = useState<RecorderStatus>("idle")
   const [chunks, setChunks] = useState<WavChunk[]>([])
@@ -83,8 +85,27 @@ export function useRecorder(options: UseRecorderOptions = {}) {
   const startTimeRef = useRef(0)
   const pausedElapsedRef = useRef(0)
   const statusRef = useRef<RecorderStatus>("idle")
+  const chunkIndexRef = useRef(0)
+  const onChunkRef = useRef(onChunk)
+  onChunkRef.current = onChunk
 
   statusRef.current = status
+
+  const emitChunk = useCallback((merged: Float32Array) => {
+    const blob = encodeWav(merged, SAMPLE_RATE)
+    const url = URL.createObjectURL(blob)
+    const chunk: WavChunk = {
+      id: crypto.randomUUID(),
+      blob,
+      url,
+      duration: merged.length / SAMPLE_RATE,
+      timestamp: Date.now(),
+      chunkIndex: chunkIndexRef.current,
+    }
+    chunkIndexRef.current++
+    setChunks((prev) => [...prev, chunk])
+    onChunkRef.current?.(chunk)
+  }, [])
 
   const flushChunk = useCallback(() => {
     if (samplesRef.current.length === 0) return
@@ -99,17 +120,8 @@ export function useRecorder(options: UseRecorderOptions = {}) {
     samplesRef.current = []
     sampleCountRef.current = 0
 
-    const blob = encodeWav(merged, SAMPLE_RATE)
-    const url = URL.createObjectURL(blob)
-    const chunk: WavChunk = {
-      id: crypto.randomUUID(),
-      blob,
-      url,
-      duration: merged.length / SAMPLE_RATE,
-      timestamp: Date.now(),
-    }
-    setChunks((prev) => [...prev, chunk])
-  }, [])
+    emitChunk(merged)
+  }, [emitChunk])
 
   const start = useCallback(async () => {
     if (statusRef.current === "recording") return
@@ -137,7 +149,6 @@ export function useRecorder(options: UseRecorderOptions = {}) {
         sampleCountRef.current += resampled.length
 
         if (sampleCountRef.current >= chunkThreshold) {
-          // flush synchronously from the collected buffers
           const totalLen = samplesRef.current.reduce((n, b) => n + b.length, 0)
           const merged = new Float32Array(totalLen)
           let off = 0
@@ -148,16 +159,7 @@ export function useRecorder(options: UseRecorderOptions = {}) {
           samplesRef.current = []
           sampleCountRef.current = 0
 
-          const blob = encodeWav(merged, SAMPLE_RATE)
-          const url = URL.createObjectURL(blob)
-          const chunk: WavChunk = {
-            id: crypto.randomUUID(),
-            blob,
-            url,
-            duration: merged.length / SAMPLE_RATE,
-            timestamp: Date.now(),
-          }
-          setChunks((prev) => [...prev, chunk])
+          emitChunk(merged)
         }
       }
 
@@ -171,9 +173,11 @@ export function useRecorder(options: UseRecorderOptions = {}) {
 
       samplesRef.current = []
       sampleCountRef.current = 0
+      chunkIndexRef.current = 0
       pausedElapsedRef.current = 0
       startTimeRef.current = Date.now()
       setElapsed(0)
+      setChunks([])
       setStatus("recording")
 
       timerRef.current = setInterval(() => {
@@ -186,7 +190,7 @@ export function useRecorder(options: UseRecorderOptions = {}) {
     } catch {
       setStatus("idle")
     }
-  }, [deviceId, chunkThreshold])
+  }, [deviceId, chunkThreshold, emitChunk])
 
   const stop = useCallback(() => {
     flushChunk()
@@ -222,7 +226,6 @@ export function useRecorder(options: UseRecorderOptions = {}) {
     setChunks([])
   }, [chunks])
 
-  // cleanup on unmount
   useEffect(() => {
     return () => {
       processorRef.current?.disconnect()
@@ -234,5 +237,16 @@ export function useRecorder(options: UseRecorderOptions = {}) {
     }
   }, [])
 
-  return { status, start, stop, pause, resume, chunks, elapsed, stream, clearChunks }
+  return {
+    status,
+    start,
+    stop,
+    pause,
+    resume,
+    chunks,
+    elapsed,
+    stream,
+    clearChunks,
+    chunkIndex: chunkIndexRef.current,
+  }
 }
