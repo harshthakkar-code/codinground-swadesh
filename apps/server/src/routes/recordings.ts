@@ -1,28 +1,28 @@
-import { db } from "@my-better-t-app/db";
+import type { AppDb } from "@my-better-t-app/db";
 import { chunks, recordings, transcriptions } from "@my-better-t-app/db/schema";
-import { env } from "@my-better-t-app/env/server";
 import { and, asc, desc, eq } from "drizzle-orm";
 import { Hono } from "hono";
-import { streamSSE } from "hono/streaming";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
 
-const UPLOADS_DIR = join(import.meta.dir ?? process.cwd(), "..", "..", "uploads");
+import type { Env } from "../types";
 
-const sseClients = new Map<string, Array<(data: string) => void>>();
+type AppEnv = { Bindings: Env };
 
-function notifySSE(recordingId: string, payload: unknown): void {
-  const listeners = sseClients.get(recordingId);
-  if (!listeners) return;
-  const data = JSON.stringify(payload);
-  for (const send of listeners) {
-    send(data);
+function getDb(c: { get: (key: string) => unknown }): AppDb {
+  return c.get("db" as never) as AppDb;
+}
+
+function runBackground(c: { executionCtx?: { waitUntil(p: Promise<unknown>): void } }, p: Promise<unknown>): void {
+  if (c.executionCtx?.waitUntil) {
+    c.executionCtx.waitUntil(p);
+  } else {
+    p.catch(() => {});
   }
 }
 
-const app = new Hono();
+const app = new Hono<AppEnv>();
 
 app.get("/", async (c) => {
+  const db = getDb(c);
   const allRecordings = await db
     .select()
     .from(recordings)
@@ -31,6 +31,7 @@ app.get("/", async (c) => {
 });
 
 app.post("/", async (c) => {
+  const db = getDb(c);
   const [recording] = await db
     .insert(recordings)
     .values({ status: "recording" })
@@ -39,6 +40,8 @@ app.post("/", async (c) => {
 });
 
 app.post("/upload", async (c) => {
+  const db = getDb(c);
+  const bucket = c.env.AUDIO_BUCKET;
   const formData = await c.req.formData();
   const file = formData.get("file") as File | null;
 
@@ -52,23 +55,20 @@ app.post("/upload", async (c) => {
     .returning();
 
   const recordingId = recording.id;
-  const dir = join(UPLOADS_DIR, recordingId);
-  await mkdir(dir, { recursive: true });
-
   const ext = file.name.split(".").pop() ?? "wav";
   const fileName = `uploaded-audio.${ext}`;
   const arrayBuf = await file.arrayBuffer();
-  const buffer = Buffer.from(arrayBuf);
-  const filePath = join(dir, fileName);
-  await writeFile(filePath, buffer);
 
-  // Background: run diarization on the uploaded file
-  diarizeUploadedFile(recordingId, buffer, fileName).catch(() => {});
+  await bucket.put(`${recordingId}/${fileName}`, arrayBuf);
+
+  runBackground(c, diarizeUploadedFile(db, c.env, recordingId, arrayBuf, fileName));
 
   return c.json({ id: recordingId });
 });
 
 app.post("/:id/chunks", async (c) => {
+  const db = getDb(c);
+  const bucket = c.env.AUDIO_BUCKET;
   const recordingId = c.req.param("id");
   const formData = await c.req.formData();
   const file = formData.get("file") as File | null;
@@ -82,14 +82,11 @@ app.post("/:id/chunks", async (c) => {
   const chunkIndex = Number.parseInt(chunkIndexStr, 10);
   const duration = durationStr ? Number.parseFloat(durationStr) : 0;
 
-  const dir = join(UPLOADS_DIR, recordingId);
-  await mkdir(dir, { recursive: true });
-
   const arrayBuf = await file.arrayBuffer();
-  const buffer = Buffer.from(arrayBuf);
   const fileName = `chunk-${chunkIndex}.wav`;
-  const filePath = join(dir, fileName);
-  await writeFile(filePath, buffer);
+  const r2Key = `${recordingId}/${fileName}`;
+
+  await bucket.put(r2Key, arrayBuf);
 
   const [chunk] = await db
     .insert(chunks)
@@ -97,18 +94,22 @@ app.post("/:id/chunks", async (c) => {
       recordingId,
       chunkIndex,
       fileName,
-      fileSize: buffer.length,
+      fileSize: arrayBuf.byteLength,
       duration,
-      bucketPath: filePath,
+      bucketPath: r2Key,
     })
     .returning();
 
   let transcriptionText = "";
   try {
     const transcribeForm = new FormData();
-    transcribeForm.append("file", new Blob([buffer], { type: "audio/wav" }), fileName);
+    transcribeForm.append(
+      "file",
+      new Blob([arrayBuf], { type: "audio/wav" }),
+      fileName,
+    );
 
-    const resp = await fetch(`${env.TRANSCRIPTION_SERVICE_URL}/transcribe`, {
+    const resp = await fetch(`${c.env.TRANSCRIPTION_SERVICE_URL}/transcribe`, {
       method: "POST",
       body: transcribeForm,
     });
@@ -130,13 +131,6 @@ app.post("/:id/chunks", async (c) => {
           isFinal: false,
         });
       }
-
-      notifySSE(recordingId, {
-        type: "transcription",
-        chunkIndex,
-        text: transcriptionText,
-        segments: result.segments,
-      });
     }
   } catch {
     // Transcription service unavailable -- chunk is still acked
@@ -150,6 +144,7 @@ app.post("/:id/chunks", async (c) => {
 });
 
 app.patch("/:id/complete", async (c) => {
+  const db = getDb(c);
   const recordingId = c.req.param("id");
   const body = await c.req.json<{ totalChunks: number; totalDuration: number }>();
 
@@ -163,32 +158,32 @@ app.patch("/:id/complete", async (c) => {
     })
     .where(eq(recordings.id, recordingId));
 
-  notifySSE(recordingId, { type: "status", status: "transcribing" });
-
-  // Background: concatenate chunks and run diarization
-  diarizeRecording(recordingId, body.totalChunks).catch(() => {
-    // logged inside
-  });
+  runBackground(c, diarizeRecording(db, c.env, recordingId, body.totalChunks));
 
   return c.json({ ok: true });
 });
 
-async function diarizeRecording(recordingId: string, totalChunks: number): Promise<void> {
+async function diarizeRecording(
+  db: AppDb,
+  env: Env,
+  recordingId: string,
+  totalChunks: number,
+): Promise<void> {
   try {
-    const dir = join(UPLOADS_DIR, recordingId);
-    const chunkBuffers: Buffer[] = [];
+    const chunkBuffers: ArrayBuffer[] = [];
 
     for (let i = 0; i < totalChunks; i++) {
-      const filePath = join(dir, `chunk-${i}.wav`);
-      const buf = await readFile(filePath);
-      // Skip WAV headers (44 bytes) for all chunks except the first
-      chunkBuffers.push(i === 0 ? buf : buf.subarray(44));
+      const obj = await env.AUDIO_BUCKET.get(`${recordingId}/chunk-${i}.wav`);
+      if (!obj) throw new Error(`Chunk ${i} not found in R2`);
+      chunkBuffers.push(await obj.arrayBuffer());
     }
 
-    // Rebuild WAV header for concatenated audio
     const concatenated = concatenateWavBuffers(chunkBuffers);
-    const fullPath = join(dir, "full-recording.wav");
-    await writeFile(fullPath, concatenated);
+
+    await env.AUDIO_BUCKET.put(
+      `${recordingId}/full-recording.wav`,
+      concatenated,
+    );
 
     const formData = new FormData();
     formData.append(
@@ -211,7 +206,6 @@ async function diarizeRecording(recordingId: string, totalChunks: number): Promi
       speaker_count: number;
     };
 
-    // Clear non-final transcriptions and insert diarized ones
     await db
       .delete(transcriptions)
       .where(
@@ -236,28 +230,19 @@ async function diarizeRecording(recordingId: string, totalChunks: number): Promi
         speakerCount: result.speaker_count,
       })
       .where(eq(recordings.id, recordingId));
-
-    notifySSE(recordingId, {
-      type: "diarization_complete",
-      speakerCount: result.speaker_count,
-      segments: result.segments,
-    });
-  } catch (err) {
+  } catch {
     await db
       .update(recordings)
       .set({ status: "completed" })
       .where(eq(recordings.id, recordingId));
-
-    notifySSE(recordingId, {
-      type: "diarization_error",
-      error: err instanceof Error ? err.message : "Unknown error",
-    });
   }
 }
 
 async function diarizeUploadedFile(
+  db: AppDb,
+  env: Env,
   recordingId: string,
-  buffer: Buffer,
+  buffer: ArrayBuffer,
   fileName: string,
 ): Promise<void> {
   try {
@@ -316,36 +301,40 @@ async function diarizeUploadedFile(
   }
 }
 
-function concatenateWavBuffers(buffers: Buffer[]): Buffer {
-  if (buffers.length === 0) return Buffer.alloc(0);
+function concatenateWavBuffers(buffers: ArrayBuffer[]): ArrayBuffer {
+  if (buffers.length === 0) return new ArrayBuffer(0);
 
+  const WAV_HEADER_SIZE = 44;
   let dataSize = 0;
-  for (const buf of buffers) {
-    dataSize += buf === buffers[0] ? buf.length - 44 : buf.length;
+  for (let i = 0; i < buffers.length; i++) {
+    dataSize += i === 0 ? buffers[i].byteLength - WAV_HEADER_SIZE : buffers[i].byteLength;
   }
 
-  const header = Buffer.alloc(44);
-  buffers[0].copy(header, 0, 0, 44);
+  const header = new Uint8Array(WAV_HEADER_SIZE);
+  header.set(new Uint8Array(buffers[0], 0, WAV_HEADER_SIZE));
 
-  // Update RIFF chunk size
-  header.writeUInt32LE(36 + dataSize, 4);
-  // Update data sub-chunk size
-  header.writeUInt32LE(dataSize, 40);
+  const view = new DataView(header.buffer);
+  // RIFF chunk size
+  view.setUint32(4, 36 + dataSize, true);
+  // data sub-chunk size
+  view.setUint32(40, dataSize, true);
 
-  const result = Buffer.alloc(44 + dataSize);
-  header.copy(result, 0);
+  const result = new Uint8Array(WAV_HEADER_SIZE + dataSize);
+  result.set(header, 0);
 
-  let offset = 44;
-  for (const buf of buffers) {
-    const start = buf === buffers[0] ? 44 : 0;
-    buf.copy(result, offset, start);
-    offset += buf.length - start;
+  let offset = WAV_HEADER_SIZE;
+  for (let i = 0; i < buffers.length; i++) {
+    const start = i === 0 ? WAV_HEADER_SIZE : 0;
+    const src = new Uint8Array(buffers[i], start);
+    result.set(src, offset);
+    offset += src.byteLength;
   }
 
-  return result;
+  return result.buffer;
 }
 
 app.get("/:id/status", async (c) => {
+  const db = getDb(c);
   const recordingId = c.req.param("id");
 
   const [recording] = await db
@@ -374,6 +363,8 @@ app.get("/:id/status", async (c) => {
 });
 
 app.post("/:id/reconcile", async (c) => {
+  const db = getDb(c);
+  const bucket = c.env.AUDIO_BUCKET;
   const recordingId = c.req.param("id");
   const formData = await c.req.formData();
   const file = formData.get("file") as File | null;
@@ -387,14 +378,11 @@ app.post("/:id/reconcile", async (c) => {
   const chunkIndex = Number.parseInt(chunkIndexStr, 10);
   const duration = durationStr ? Number.parseFloat(durationStr) : 0;
 
-  const dir = join(UPLOADS_DIR, recordingId);
-  await mkdir(dir, { recursive: true });
-
   const arrayBuf = await file.arrayBuffer();
-  const buffer = Buffer.from(arrayBuf);
   const fileName = `chunk-${chunkIndex}.wav`;
-  const filePath = join(dir, fileName);
-  await writeFile(filePath, buffer);
+  const r2Key = `${recordingId}/${fileName}`;
+
+  await bucket.put(r2Key, arrayBuf);
 
   const [chunk] = await db
     .insert(chunks)
@@ -402,9 +390,9 @@ app.post("/:id/reconcile", async (c) => {
       recordingId,
       chunkIndex,
       fileName,
-      fileSize: buffer.length,
+      fileSize: arrayBuf.byteLength,
       duration,
-      bucketPath: filePath,
+      bucketPath: r2Key,
     })
     .returning();
 
@@ -412,6 +400,7 @@ app.post("/:id/reconcile", async (c) => {
 });
 
 app.get("/:id/transcript", async (c) => {
+  const db = getDb(c);
   const recordingId = c.req.param("id");
 
   const [recording] = await db
@@ -443,38 +432,6 @@ app.get("/:id/transcript", async (c) => {
       end: s.endTime,
       text: s.text,
     })),
-  });
-});
-
-app.get("/:id/transcript/stream", (c) => {
-  const recordingId = c.req.param("id");
-
-  return streamSSE(c, async (stream) => {
-    const send = (data: string) => {
-      stream.writeSSE({ data }).catch(() => {});
-    };
-
-    if (!sseClients.has(recordingId)) {
-      sseClients.set(recordingId, []);
-    }
-    sseClients.get(recordingId)!.push(send);
-
-    await stream.writeSSE({ data: JSON.stringify({ type: "connected" }) });
-
-    stream.onAbort(() => {
-      const listeners = sseClients.get(recordingId);
-      if (listeners) {
-        const idx = listeners.indexOf(send);
-        if (idx !== -1) listeners.splice(idx, 1);
-        if (listeners.length === 0) sseClients.delete(recordingId);
-      }
-    });
-
-    // Keep alive
-    while (true) {
-      await stream.writeSSE({ data: JSON.stringify({ type: "ping" }) });
-      await stream.sleep(15000);
-    }
   });
 });
 

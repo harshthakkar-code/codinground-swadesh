@@ -45,8 +45,9 @@ export async function listChunks(recordingId: string): Promise<number[]> {
   try {
     const dir = await getRecordingDir(recordingId, false)
     const indices: number[] = []
+    const entries = dir as unknown as AsyncIterable<[string, FileSystemHandle]>
 
-    for await (const [name] of dir.entries()) {
+    for await (const [name] of entries) {
       const match = name.match(/^chunk-(\d+)\.wav$/)
       if (match?.[1]) {
         indices.push(Number.parseInt(match[1], 10))
@@ -84,7 +85,8 @@ export async function listRecordings(): Promise<string[]> {
   try {
     const root = await getRoot()
     const ids: string[] = []
-    for await (const [name, handle] of root.entries()) {
+    const entries = root as unknown as AsyncIterable<[string, FileSystemHandle]>
+    for await (const [name, handle] of entries) {
       if (handle.kind === "directory") {
         ids.push(name)
       }

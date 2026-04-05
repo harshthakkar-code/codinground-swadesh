@@ -7,9 +7,11 @@ export interface ChunkEntry {
   status: ChunkUploadStatus
   retries: number
   ackId?: string
+  transcription?: string
 }
 
 export type QueueListener = (entries: ChunkEntry[]) => void
+export type TranscriptionListener = (chunkIndex: number, text: string) => void
 
 const MAX_RETRIES = 5
 const MAX_CONCURRENCY = 2
@@ -18,6 +20,7 @@ const BASE_DELAY_MS = 1000
 export class UploadQueue {
   private entries: ChunkEntry[] = []
   private listeners: QueueListener[] = []
+  private transcriptionListeners: TranscriptionListener[] = []
   private activeUploads = 0
   private serverUrl: string
   private recordingId: string
@@ -48,6 +51,14 @@ export class UploadQueue {
     return () => {
       const idx = this.listeners.indexOf(listener)
       if (idx !== -1) this.listeners.splice(idx, 1)
+    }
+  }
+
+  onTranscription(listener: TranscriptionListener): () => void {
+    this.transcriptionListeners.push(listener)
+    return () => {
+      const idx = this.transcriptionListeners.indexOf(listener)
+      if (idx !== -1) this.transcriptionListeners.splice(idx, 1)
     }
   }
 
@@ -98,9 +109,16 @@ export class UploadQueue {
 
       if (!resp.ok) throw new Error(`Upload failed: ${resp.status}`)
 
-      const result = (await resp.json()) as { ackId: string }
+      const result = (await resp.json()) as { ackId: string; transcription?: string }
       pending.status = "acked"
       pending.ackId = result.ackId
+      pending.transcription = result.transcription
+
+      if (result.transcription) {
+        for (const listener of this.transcriptionListeners) {
+          listener(pending.chunkIndex, result.transcription)
+        }
+      }
     } catch {
       pending.retries++
       if (pending.retries >= MAX_RETRIES) {

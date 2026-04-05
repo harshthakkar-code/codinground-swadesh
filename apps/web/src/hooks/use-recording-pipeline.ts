@@ -25,6 +25,7 @@ export type PipelineStatus =
   | "completed"
 
 const SERVER_URL = env.NEXT_PUBLIC_SERVER_URL
+const POLL_INTERVAL_MS = 3000
 
 export function useRecordingPipeline(options: { chunkDuration?: number; deviceId?: string } = {}) {
   const { chunkDuration = 5, deviceId } = options
@@ -38,8 +39,9 @@ export function useRecordingPipeline(options: { chunkDuration?: number; deviceId
   const [diarizationError, setDiarizationError] = useState<string | null>(null)
 
   const queueRef = useRef<UploadQueue | null>(null)
-  const sseRef = useRef<EventSource | null>(null)
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const recordingIdRef = useRef<string | null>(null)
+  const pollingActiveRef = useRef(false)
 
   const handleChunk = useCallback(async (chunk: WavChunk) => {
     const id = recordingIdRef.current
@@ -56,7 +58,6 @@ export function useRecordingPipeline(options: { chunkDuration?: number; deviceId
     onChunk: handleChunk,
   })
 
-  // Sync recorder status to pipeline
   useEffect(() => {
     if (recorder.status === "recording") {
       setPipelineStatus("recording")
@@ -67,40 +68,67 @@ export function useRecordingPipeline(options: { chunkDuration?: number; deviceId
     }
   }, [recorder.status])
 
-  const connectSSE = useCallback((id: string) => {
-    const es = new EventSource(`${SERVER_URL}/api/recordings/${id}/transcript/stream`)
+  const stopPolling = useCallback(() => {
+    pollingActiveRef.current = false
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current)
+      pollTimerRef.current = null
+    }
+  }, [])
 
-    es.onmessage = (event) => {
+  const startPolling = useCallback((id: string) => {
+    pollingActiveRef.current = true
+
+    const poll = async () => {
+      if (!pollingActiveRef.current) return
+
       try {
-        const data = JSON.parse(event.data)
+        const resp = await fetch(`${SERVER_URL}/api/recordings/${id}/transcript`)
+        if (!resp.ok) return
 
-        if (data.type === "transcription" && data.text) {
-          setLiveTranscript((prev) => [...prev, data.text])
+        const data = (await resp.json()) as {
+          status: string
+          speakerCount: number | null
+          isFinal: boolean
+          segments: Array<{ speaker?: string; start: number; end: number; text: string }>
         }
 
-        if (data.type === "diarization_complete") {
-          setFinalTranscript(data.segments ?? [])
+        if (data.isFinal && data.segments.length > 0) {
+          setFinalTranscript(data.segments)
           setSpeakerCount(data.speakerCount ?? 0)
           setPipelineStatus("completed")
-          es.close()
+          stopPolling()
+          return
         }
 
-        if (data.type === "diarization_error") {
-          setDiarizationError(data.error ?? "Diarization failed")
+        if (data.status === "completed" && !data.isFinal) {
+          setDiarizationError("Speaker identification unavailable")
           setPipelineStatus("completed")
-          es.close()
+          stopPolling()
+          return
         }
 
-        if (data.type === "status" && data.status === "transcribing") {
+        if (data.status === "failed") {
+          setDiarizationError("Processing failed")
+          setPipelineStatus("completed")
+          stopPolling()
+          return
+        }
+
+        if (data.status === "transcribing") {
           setPipelineStatus("transcribing")
         }
       } catch {
-        // Ignore malformed SSE data
+        // Polling failed, will retry
+      }
+
+      if (pollingActiveRef.current) {
+        pollTimerRef.current = setTimeout(poll, POLL_INTERVAL_MS)
       }
     }
 
-    sseRef.current = es
-  }, [])
+    pollTimerRef.current = setTimeout(poll, POLL_INTERVAL_MS)
+  }, [stopPolling])
 
   const start = useCallback(async () => {
     setLiveTranscript([])
@@ -119,15 +147,18 @@ export function useRecordingPipeline(options: { chunkDuration?: number; deviceId
 
       const queue = new UploadQueue(SERVER_URL, id)
       queue.onUpdate(setUploadEntries)
+      queue.onTranscription((_chunkIndex, text) => {
+        setLiveTranscript((prev) => [...prev, text])
+      })
       queueRef.current = queue
 
-      connectSSE(id)
+      startPolling(id)
 
       await recorder.start()
     } catch {
       setPipelineStatus("idle")
     }
-  }, [recorder, connectSSE])
+  }, [recorder, startPolling])
 
   const stop = useCallback(async () => {
     recorder.stop()
@@ -141,7 +172,6 @@ export function useRecordingPipeline(options: { chunkDuration?: number; deviceId
       totalDuration: recorder.elapsed,
     })
 
-    // Wait for uploads to finish (poll every 500ms)
     const queue = queueRef.current
     if (queue) {
       await new Promise<void>((resolve) => {
@@ -180,7 +210,7 @@ export function useRecordingPipeline(options: { chunkDuration?: number; deviceId
   }, [recorder])
 
   const reset = useCallback(() => {
-    sseRef.current?.close()
+    stopPolling()
     queueRef.current?.abort()
     if (recordingIdRef.current) {
       clearRecording(recordingIdRef.current)
@@ -194,9 +224,8 @@ export function useRecordingPipeline(options: { chunkDuration?: number; deviceId
     setDiarizationError(null)
     setPipelineStatus("idle")
     recorder.clearChunks()
-  }, [recorder])
+  }, [recorder, stopPolling])
 
-  // Reconciliation on mount: check for unfinished recordings in OPFS
   useEffect(() => {
     const reconcile = async () => {
       const ids = await listRecordings()
@@ -240,13 +269,12 @@ export function useRecordingPipeline(options: { chunkDuration?: number; deviceId
     reconcile()
   }, [chunkDuration])
 
-  // Cleanup on unmount
   useEffect(() => {
     return () => {
-      sseRef.current?.close()
+      stopPolling()
       queueRef.current?.abort()
     }
-  }, [])
+  }, [stopPolling])
 
   return {
     pipelineStatus,
